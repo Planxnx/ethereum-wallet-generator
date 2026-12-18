@@ -153,6 +153,8 @@ Copyright (C) 2023 Planxnx <planxthanee@gmail.com>
 
 Requires only a standard GPU graphics driver with OpenCL support (NVIDIA, AMD, or Intel) — **no CUDA toolkit or CGO compiler is required**, and every GPU match is independently re-derived and verified on CPU before output.
 
+> **When to use `-gpu` vs. CPU:** GPU acceleration shines on **vanity searches** (`-prefix`, `-suffix`, `-contains`, `-regex`) and **large batches** (`-n 100000+`), where thousands of parallel work-items saturate the GPU and discard misses on-device before CPU verification. For **tiny unfiltered batches** (such as the default `-n 10`), CPU mode is faster because it skips OpenCL buffer/dispatch setup and per-hit CPU verification overhead. *(The very first run on a new GPU compiles and caches the OpenCL kernel for a few seconds; subsequent runs start immediately.)*
+
 Measured on NVIDIA GeForce RTX 3070 Laptop GPU (8 GB, OpenCL 3.0) vs. 8-core CPU on the same machine:
 
 | Mode | CPU (`-c 8`) | GPU (`-gpu`) | Speedup |
