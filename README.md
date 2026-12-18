@@ -40,7 +40,7 @@
 - Blazing fast wallets generate. Speeding up to **+100k wallet/sec** (/w concurrency and only privatekey mode)⚡️
 - Supports to generating until got the vanity wallet addresses you want 🤩 (using `-n -1` and `-limit <number>` flags)
 - ∞ Infinite wallet generating! (set number to 0 to active infinite loop) ∞
-- Generate word seed phrase with BIP-39 mnemonic (support 12, 24 Word Seed Phrase) (Default is 128 bits for 12 words).
+- Generate word seed phrase with BIP-39 mnemonic (support 12, 24 Word Seed Phrase) (Default is 128 bits for 12 words), with optional BIP-39 passphrase(s) (`-passphrase`, `-passphrase-file`).
 - Embedded Database Supported! (with SQLite3). It's easiest to generate, manage, search a billion wallets without any pain.
 - Tiny Sizes and Superior Speed with Golang 🚀 (required go 1.21 or higher)
 - No Go? No Problem! [Docker images 🐳](https://hub.docker.com/r/planxthanee/ethereum-wallet-generator) or [exec files](https://github.com/Planxnx/ethereum-wallet-generator/releases/latest) are provided for you
@@ -102,8 +102,10 @@ Usage of ethereum-wallet-generator:
   -prefix     string show only result that prefix was matched with the given letters  (support for single character)
   -suffix     string show only result that suffix was matched with the given letters (support for single character)
   -regex      string show only result that was matched with given regex (eg. ^0x99 or ^0x00)
-  -dryrun     bool   generate wallet without a result (used for benchmark speed)
-  -compatible bool   logging compatible mode (turn this on to fix logging glitch)
+  -dryrun          bool   generate wallet without a result (used for benchmark speed)
+  -compatible      bool   logging compatible mode (turn this on to fix logging glitch)
+  -passphrase      string BIP-39 passphrase(s) for wallet generation (comma-separated or repeat flag for multiple passphrases; mode 1 only)
+  -passphrase-file string path to file containing BIP-39 passphrases, one per line (mode 1 only)
 ```
 
 ## Benchmark
@@ -234,6 +236,17 @@ Address                                    Seed
 Resolved Speed: 0.14 w/s
 Total Duration: 13.857967333s
 Total Wallet Resolved: 2 w
+```
+
+### **🔐 Generate vanity wallets with BIP-39 passphrase(s):**
+
+```console
+# Single passphrase
+$ ethereum-wallet-generator -n -1 -limit 3 -prefix 0x000 -passphrase "myvanity-01" -c 8
+
+# Multiple passphrases (comma-separated, repeated flags, or from a file)
+$ ethereum-wallet-generator -n -1 -limit 3 -prefix 0x000 -passphrase "myvanity-01,myvanity-02" -c 8
+$ ethereum-wallet-generator -n -1 -limit 3 -prefix 0x000 -passphrase-file passphrases.txt -c 8
 ```
 
 ### **📚 Storing to embeded databse(SQLite3) to easily management:**

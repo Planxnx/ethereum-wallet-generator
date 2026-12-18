@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/planxnx/ethereum-wallet-generator/internal/progressbar"
 	"github.com/planxnx/ethereum-wallet-generator/internal/repository"
@@ -60,21 +61,7 @@ func (g *Generator) Start() (err error) {
 		}
 
 		if w := g.repo.Result(); len(w) > 0 && !g.config.DryRun {
-			col2Name := "Seed"
-			var result strings.Builder
-			for _, wallet := range w {
-				col2 := wallet.Mnemonic
-				if wallet.Mnemonic == "" {
-					col2 = wallet.PrivateKey
-					col2Name = "Private Key"
-				}
-				if _, err := fmt.Fprintf(&result, "%-42s %s\n", wallet.Address, col2); err != nil {
-					continue
-				}
-			}
-			fmt.Printf("\n%-42s %s\n", "Address", col2Name)
-			fmt.Printf("%-42s %s\n", strings.Repeat("-", 42), strings.Repeat("-", 90))
-			fmt.Println(result.String())
+			fmt.Println(formatWalletsTable(w))
 		}
 
 		fmt.Printf("\nResolved Speed: %.2f w/s\n", float64(resolvedCount.Load())/time.Since(start).Seconds())
@@ -147,4 +134,47 @@ func (g *Generator) Shutdown() (err error) {
 	}()
 	g.shutDownWg.Wait()
 	return nil
+}
+
+func formatWalletsTable(w []*wallets.Wallet) string {
+	col2Name := "Seed"
+	hasPassphrase := false
+	passphraseWidth := len("Passphrase")
+
+	for _, wallet := range w {
+		if wallet.Mnemonic == "" {
+			col2Name = "Private Key"
+		}
+		if wallet.Passphrase != "" {
+			hasPassphrase = true
+			if wLen := utf8.RuneCountInString(wallet.Passphrase); wLen > passphraseWidth {
+				passphraseWidth = wLen
+			}
+		}
+	}
+
+	var out strings.Builder
+	if hasPassphrase {
+		_, _ = fmt.Fprintf(&out, "\n%-42s %-*s %s\n", "Address", passphraseWidth, "Passphrase", col2Name)
+		_, _ = fmt.Fprintf(&out, "%-42s %-*s %s\n", strings.Repeat("-", 42), passphraseWidth, strings.Repeat("-", passphraseWidth), strings.Repeat("-", 90))
+		for _, wallet := range w {
+			col2 := wallet.Mnemonic
+			if col2 == "" {
+				col2 = wallet.PrivateKey
+			}
+			_, _ = fmt.Fprintf(&out, "%-42s %-*s %s\n", wallet.Address, passphraseWidth, wallet.Passphrase, col2)
+		}
+		return out.String()
+	}
+
+	_, _ = fmt.Fprintf(&out, "\n%-42s %s\n", "Address", col2Name)
+	_, _ = fmt.Fprintf(&out, "%-42s %s\n", strings.Repeat("-", 42), strings.Repeat("-", 90))
+	for _, wallet := range w {
+		col2 := wallet.Mnemonic
+		if col2 == "" {
+			col2 = wallet.PrivateKey
+		}
+		_, _ = fmt.Fprintf(&out, "%-42s %s\n", wallet.Address, col2)
+	}
+	return out.String()
 }

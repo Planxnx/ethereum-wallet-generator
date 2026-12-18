@@ -1,12 +1,15 @@
 package main
 
 import (
+	"bufio"
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"syscall"
@@ -22,6 +25,17 @@ import (
 	"github.com/planxnx/ethereum-wallet-generator/wallets"
 )
 
+type stringSliceFlag []string
+
+func (s *stringSliceFlag) String() string {
+	return strings.Join(*s, ",")
+}
+
+func (s *stringSliceFlag) Set(value string) error {
+	*s = append(*s, value)
+	return nil
+}
+
 func init() {
 	if _, err := os.Stat("db"); os.IsNotExist(err) {
 		if err := os.Mkdir("db", 0o750); err != nil {
@@ -31,15 +45,6 @@ func init() {
 }
 
 func main() {
-	// Context with gracefully shutdown signal
-	ctx, stop := signal.NotifyContext(context.Background(),
-		syscall.SIGHUP,  // kill -SIGHUP XXXX
-		syscall.SIGINT,  // kill -SIGINT XXXX or Ctrl+c
-		syscall.SIGQUIT, // kill -SIGQUIT XXXX
-		syscall.SIGTERM, // kill -SIGTERM XXXX
-	)
-	defer stop()
-
 	fmt.Println("===============ETH Wallet Generator===============")
 	fmt.Println(" ")
 
@@ -57,7 +62,27 @@ func main() {
 	isDryrun := flag.Bool("dryrun", false, "generate wallet without a result (used for benchmark speed)")
 	isCompatible := flag.Bool("compatible", false, "logging compatible mode (turn this on to fix logging glitch)")
 	mode := flag.Int("mode", 1, "wallet generate mode [1: normal mode, 2: only private key mode(generate only privatekey, this fastest mode)]")
+	var passphraseFlags stringSliceFlag
+	flag.Var(&passphraseFlags, "passphrase", "BIP-39 passphrase(s) for wallet generation (comma-separated or repeat flag for multiple passphrases; mode 1 only)")
+	passphraseFile := flag.String("passphrase-file", "", "path to file containing BIP-39 passphrases, one per line (mode 1 only)")
 	flag.Parse()
+
+	passphrases, hasCustomPassphrase, err := loadPassphrases(passphraseFlags, *passphraseFile)
+	if err != nil {
+		log.Fatalf("Passphrase Error: %v", err)
+	}
+	if err := validatePassphraseMode(*mode, hasCustomPassphrase); err != nil {
+		log.Fatalf("Passphrase Error: %v", err)
+	}
+
+	// Context with gracefully shutdown signal
+	ctx, stop := signal.NotifyContext(context.Background(),
+		syscall.SIGHUP,  // kill -SIGHUP XXXX
+		syscall.SIGINT,  // kill -SIGINT XXXX or Ctrl+c
+		syscall.SIGQUIT, // kill -SIGQUIT XXXX
+		syscall.SIGTERM, // kill -SIGTERM XXXX
+	)
+	defer stop()
 
 	// Wallet Address Validator
 	r, err := regexp.Compile(*regEx)
@@ -149,7 +174,7 @@ func main() {
 	var walletGenerator wallets.Generator
 	switch *mode {
 	case 1:
-		walletGenerator = wallets.NewGeneratorMnemonic(*bits)
+		walletGenerator = wallets.NewGeneratorMnemonicWithPassphrases(*bits, passphrases...)
 	case 2:
 		walletGenerator = wallets.NewGeneratorPrivatekey()
 	default:
@@ -184,4 +209,60 @@ func main() {
 	if err := generator.Start(); err != nil {
 		log.Printf("Generator Error: %+v", err)
 	}
+}
+
+func loadPassphrases(flagValues []string, filePath string) ([]string, bool, error) {
+	seen := make(map[string]struct{})
+	result := make([]string, 0, len(flagValues))
+	addUnique := func(p string) {
+		if _, ok := seen[p]; ok {
+			return
+		}
+		seen[p] = struct{}{}
+		result = append(result, p)
+	}
+
+	for _, raw := range flagValues {
+		if raw == "" {
+			continue
+		}
+		for _, part := range strings.Split(raw, ",") {
+			if part == "" {
+				continue
+			}
+			addUnique(part)
+		}
+	}
+
+	if filePath != "" {
+		f, err := os.Open(filepath.Clean(filePath)) //nolint:gosec // user-specified CLI passphrase file path
+		if err != nil {
+			return nil, false, fmt.Errorf("failed to open passphrase file %q: %w", filePath, err)
+		}
+		defer func() { _ = f.Close() }()
+
+		scanner := bufio.NewScanner(f)
+		for scanner.Scan() {
+			line := strings.TrimSuffix(scanner.Text(), "\r")
+			if line == "" {
+				continue
+			}
+			addUnique(line)
+		}
+		if err := scanner.Err(); err != nil {
+			return nil, false, fmt.Errorf("failed to read passphrase file %q: %w", filePath, err)
+		}
+	}
+
+	if len(result) == 0 {
+		return []string{""}, false, nil
+	}
+	return result, true, nil
+}
+
+func validatePassphraseMode(mode int, hasCustomPassphrase bool) error {
+	if hasCustomPassphrase && mode != 1 {
+		return errors.New("passphrase is only supported in mode 1 (mnemonic mode)")
+	}
+	return nil
 }

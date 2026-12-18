@@ -1,6 +1,7 @@
 package bip39
 
 import (
+	"encoding/hex"
 	"fmt"
 	"testing"
 
@@ -86,4 +87,41 @@ func TestGenerateFromEntropy(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestNewSeedWithPassphrase(t *testing.T) {
+	const mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
+
+	t.Run("official BIP-39 vectors", func(t *testing.T) {
+		testCases := []struct {
+			name       string
+			passphrase string
+			wantHex    string
+		}{
+			{
+				name:       "empty passphrase",
+				passphrase: "",
+				wantHex:    "5eb00bbddcf069084889a8ab9155568165f5c453ccb85e70811aaed6f6da5fc19a5ac40b389cd370d086206dec8aa6c43daea6690f20ad3d8d48b2d2ce9e38e4",
+			},
+			{
+				name:       "TREZOR passphrase",
+				passphrase: "TREZOR",
+				wantHex:    "c55257c360c07c72029aebc1b53c05ed0362ada38ead3e3e9efa3708e53495531f09a6987599d18264c1e1c92f2cf141630c7a3c4ab7c81b2f001698e7463b04",
+			},
+		}
+
+		for _, tc := range testCases {
+			t.Run(tc.name, func(t *testing.T) {
+				got := hex.EncodeToString(NewSeed(mnemonic, tc.passphrase))
+				assert.Equal(t, tc.wantHex, got)
+			})
+		}
+	})
+
+	t.Run("NFKD unicode normalization", func(t *testing.T) {
+		// Composed NFC "café" vs decomposed NFD "cafe\u0301" must produce identical BIP-39 seeds.
+		seedNFC := NewSeed(mnemonic, "caf\u00e9")
+		seedNFD := NewSeed(mnemonic, "cafe\u0301")
+		assert.Equal(t, seedNFD, seedNFC)
+	})
 }
