@@ -6,6 +6,7 @@ require (
 	github.com/btcsuite/btcd v0.24.2
 	github.com/btcsuite/btcd/btcutil v1.1.6
 	github.com/cheggaaa/pb/v3 v3.1.7
+	github.com/ebitengine/purego v0.10.2
 	github.com/ethereum/go-ethereum v1.16.4
 	github.com/glebarez/sqlite v1.11.0
 	github.com/pkg/errors v0.9.1

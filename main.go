@@ -16,11 +16,17 @@ import (
 	"gorm.io/gorm/logger"
 
 	"github.com/planxnx/ethereum-wallet-generator/internal/generators"
+	"github.com/planxnx/ethereum-wallet-generator/internal/gpu"
 	"github.com/planxnx/ethereum-wallet-generator/internal/progressbar"
 	"github.com/planxnx/ethereum-wallet-generator/internal/repository"
 	"github.com/planxnx/ethereum-wallet-generator/utils"
 	"github.com/planxnx/ethereum-wallet-generator/wallets"
 )
+
+type runner interface {
+	Start() error
+	Shutdown() error
+}
 
 func init() {
 	if _, err := os.Stat("db"); os.IsNotExist(err) {
@@ -57,7 +63,25 @@ func main() {
 	isDryrun := flag.Bool("dryrun", false, "generate wallet without a result (used for benchmark speed)")
 	isCompatible := flag.Bool("compatible", false, "logging compatible mode (turn this on to fix logging glitch)")
 	mode := flag.Int("mode", 1, "wallet generate mode [1: normal mode, 2: only private key mode(generate only privatekey, this fastest mode)]")
+	useGPU := flag.Bool("gpu", false, "enable GPU acceleration using OpenCL")
+	gpuDevice := flag.Int("gpu-device", 0, "set OpenCL GPU device index (use -gpu-list to inspect devices)")
+	gpuList := flag.Bool("gpu-list", false, "list available OpenCL GPU devices and exit")
+	gpuBatch := flag.Int("gpu-batch", 0, "override GPU work-items per dispatch (0 for auto)")
 	flag.Parse()
+
+	if *gpuList {
+		devices, err := gpu.ListDevices()
+		if err != nil {
+			log.Printf("GPU Error: %v", err)
+			return
+		}
+		fmt.Println("Available OpenCL GPU devices:")
+		for _, d := range devices {
+			fmt.Printf("  [%d] %s (%s) | Platform: %s | Compute Units: %d | Memory: %d MiB | %s\n",
+				d.Index, d.Name, d.Vendor, d.PlatformName, d.MaxComputeUnits, d.GlobalMemBytes/(1024*1024), d.Version)
+		}
+		return
+	}
 
 	// Wallet Address Validator
 	r, err := regexp.Compile(*regEx)
@@ -108,6 +132,18 @@ func main() {
 		*limit = *number
 	}
 
+	// Initialize GPU engine (when requested) before starting the progress bar so device info prints cleanly.
+	var (
+		gpuEngine *gpu.Engine
+		gpuFilter gpu.Filter
+	)
+	if *useGPU {
+		gpuEngine, gpuFilter = initGPUEngine(*gpuDevice, *mode, *prefix, *suffix, contains, *strict, *regEx)
+		if gpuEngine != nil {
+			defer gpuEngine.Close()
+		}
+	}
+
 	// Progress bar
 	var bar progressbar.ProgressBar
 	if *isCompatible {
@@ -145,29 +181,48 @@ func main() {
 		repo = repository.NewInMemoryRepository()
 	}
 
-	// Wallet generator
-	var walletGenerator wallets.Generator
-	switch *mode {
-	case 1:
-		walletGenerator = wallets.NewGeneratorMnemonic(*bits)
-	case 2:
-		walletGenerator = wallets.NewGeneratorPrivatekey()
-	default:
-		panic("Invalid mode. See: https://github.com/Planxnx/ethereum-wallet-generator#Modes")
-	}
+	var generator runner
+	if gpuEngine != nil {
+		generator = generators.NewGPU(
+			repo,
+			generators.GPUConfig{
+				Engine:           gpuEngine,
+				Filter:           gpuFilter,
+				AddressValidator: validateAddress,
+				ProgressBar:      bar,
+				Mode:             *mode,
+				Bits:             *bits,
+				BatchSize:        *gpuBatch,
+				DryRun:           *isDryrun,
+				Number:           *number,
+				Limit:            *limit,
+			},
+		)
+	} else {
+		// Wallet generator (CPU)
+		var walletGenerator wallets.Generator
+		switch *mode {
+		case 1:
+			walletGenerator = wallets.NewGeneratorMnemonic(*bits)
+		case 2:
+			walletGenerator = wallets.NewGeneratorPrivatekey()
+		default:
+			panic("Invalid mode. See: https://github.com/Planxnx/ethereum-wallet-generator#Modes")
+		}
 
-	generator := generators.New(
-		walletGenerator,
-		repo,
-		generators.Config{
-			AddresValidator: validateAddress,
-			ProgressBar:     bar,
-			DryRun:          *isDryrun,
-			Concurrency:     *concurrency,
-			Number:          *number,
-			Limit:           *limit,
-		},
-	)
+		generator = generators.New(
+			walletGenerator,
+			repo,
+			generators.Config{
+				AddresValidator: validateAddress,
+				ProgressBar:     bar,
+				DryRun:          *isDryrun,
+				Concurrency:     *concurrency,
+				Number:          *number,
+				Limit:           *limit,
+			},
+		)
+	}
 
 	go func() {
 		<-ctx.Done()
@@ -184,4 +239,31 @@ func main() {
 	if err := generator.Start(); err != nil {
 		log.Printf("Generator Error: %+v", err)
 	}
+}
+
+func initGPUEngine(deviceIdx, mode int, prefix, suffix string, contains []string, strict bool, regEx string) (*gpu.Engine, gpu.Filter) {
+	filter, err := gpu.CompileFilter(prefix, suffix, contains, strict, regEx)
+	if err != nil {
+		log.Printf("GPU filter error (%v); falling back to CPU", err)
+		return nil, gpu.Filter{}
+	}
+	if filter.NeedsCPUFallback {
+		log.Printf("GPU acceleration does not evaluate this regex or >%d contains patterns on-device; falling back to CPU", gpu.MaxContainsPatterns)
+		return nil, gpu.Filter{}
+	}
+
+	eng, err := gpu.NewEngine(deviceIdx)
+	if err != nil {
+		log.Printf("GPU initialization failed (%v); falling back to CPU", err)
+		return nil, gpu.Filter{}
+	}
+	if err := eng.PrepareMode(mode); err != nil {
+		eng.Close()
+		log.Printf("GPU kernel preparation failed (%v); falling back to CPU", err)
+		return nil, gpu.Filter{}
+	}
+
+	fmt.Printf("Using GPU [%d]: %s (%d CUs, %d MiB)\n",
+		eng.Device().Index, eng.Device().Name, eng.Device().MaxComputeUnits, eng.Device().GlobalMemBytes/(1024*1024))
+	return eng, filter
 }

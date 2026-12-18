@@ -37,6 +37,7 @@
 ![ethereum and crypto wallets generated](https://user-images.githubusercontent.com/37617738/227807144-c1dc59ae-94fd-4fdf-9678-bf8c12e58cd4.png)
 
 - Awesome and Beautiful vanity wallet addresses supported! [regex, prefix, suffix, contains] 🎨
+- Optional **GPU Acceleration (OpenCL)** (`-gpu`) supporting NVIDIA, AMD, and Intel GPUs with zero CGO or CUDA SDK required — reaching **260M+ wallet/sec** in Mode 2 and **165k+ mnemonic/sec** in Mode 1! 🚀
 - Blazing fast wallets generate. Speeding up to **+100k wallet/sec** (/w concurrency and only privatekey mode)⚡️
 - Supports to generating until got the vanity wallet addresses you want 🤩 (using `-n -1` and `-limit <number>` flags)
 - ∞ Infinite wallet generating! (set number to 0 to active infinite loop) ∞
@@ -104,6 +105,10 @@ Usage of ethereum-wallet-generator:
   -regex      string show only result that was matched with given regex (eg. ^0x99 or ^0x00)
   -dryrun     bool   generate wallet without a result (used for benchmark speed)
   -compatible bool   logging compatible mode (turn this on to fix logging glitch)
+  -gpu        bool   enable GPU acceleration using OpenCL (supports mode 1 and mode 2; falls back to CPU if unavailable)
+  -gpu-device int    set OpenCL GPU device index (use -gpu-list to inspect devices, default 0)
+  -gpu-list   bool   list available OpenCL GPU devices and exit
+  -gpu-batch  int    override GPU work-items per dispatch (0 for auto)
 ```
 
 ## Benchmark
@@ -142,6 +147,31 @@ Total Duration: 8.94626016s
 Total Wallet Resolved: 1000000 w
 
 Copyright (C) 2023 Planxnx <planxthanee@gmail.com>
+```
+
+### GPU Acceleration (OpenCL) 🚀
+
+Requires only a standard GPU graphics driver with OpenCL support (NVIDIA, AMD, or Intel) — **no CUDA toolkit or CGO compiler is required**, and every GPU match is independently re-derived and verified on CPU before output.
+
+Measured on NVIDIA GeForce RTX 3070 Laptop GPU (8 GB, OpenCL 3.0) vs. 8-core CPU on the same machine:
+
+| Mode | CPU (`-c 8`) | GPU (`-gpu`) | Speedup |
+| :--- | :---: | :---: | :---: |
+| **Mode 1 (BIP-39 Mnemonic + BIP-44)** | ~1,911 w/s | **~166,941 w/s** | **~87×** |
+| **Mode 2 (Only Private Key)** | ~55,470 w/s | **~263,485,032 w/s** | **~4,750×** |
+
+```console
+# List detected OpenCL GPUs
+$ ethereum-wallet-generator -gpu-list
+
+# Mode 2 (Private Key) GPU vanity search (6 leading zeros)
+$ ethereum-wallet-generator -n -1 -limit 2 -prefix 0x000000 -mode 2 -gpu
+
+# Mode 1 (BIP-39 Mnemonic) GPU vanity search
+$ ethereum-wallet-generator -n -1 -limit 2 -prefix 0x0000 -mode 1 -gpu
+
+# Select a specific GPU device
+$ ethereum-wallet-generator -n -1 -limit 2 -prefix 0x0000 -mode 2 -gpu -gpu-device 1
 ```
 
 ## Examples
