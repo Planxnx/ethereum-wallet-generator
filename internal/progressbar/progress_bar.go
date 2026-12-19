@@ -13,6 +13,7 @@ const DefaultStandardModeTemplate = `{{counters . }} | {{bar . "" "█" "█" ""
 // ProgressBar progress bar interface
 type ProgressBar interface {
 	Increment() error
+	Add(n int) error
 	SetResolved(resolved int) error
 	Finish() error
 }
@@ -55,6 +56,17 @@ func (bar *progressBar) Increment() error {
 		return errors.WithStack(bar.CompatibleMode.Add(1))
 	}
 	return errors.WithStack(bar.StandardMode.Increment().Err())
+}
+
+// Add increments progress by n items.
+func (bar *progressBar) Add(n int) error {
+	if n <= 0 {
+		return nil
+	}
+	if bar.CompatibleMode != nil {
+		return errors.WithStack(bar.CompatibleMode.Add(n))
+	}
+	return errors.WithStack(bar.StandardMode.Add(n).Err())
 }
 
 // SetResolved set resolved wallet number
