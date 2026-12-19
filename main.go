@@ -85,47 +85,7 @@ func main() {
 	defer stop()
 
 	// Wallet Address Validator
-	r, err := regexp.Compile(*regEx)
-	if err != nil {
-		panic(err)
-	}
-	contains := strings.Split(*contain, ",")
-	*prefix = utils.Add0xPrefix(*prefix)
-	validateAddress := func(address string) bool {
-		isValid := true
-		if len(contains) > 0 {
-			cb := func(contain string) bool {
-				return strings.Contains(address, contain)
-			}
-			if *strict {
-				if !utils.Have(contains, cb) {
-					isValid = false
-				}
-			} else {
-				if !utils.Some(contains, cb) {
-					isValid = false
-				}
-			}
-		}
-
-		if *prefix != "" {
-			if !strings.HasPrefix(address, *prefix) {
-				isValid = false
-			}
-		}
-
-		if *suffix != "" {
-			if !strings.HasSuffix(address, *suffix) {
-				isValid = false
-			}
-		}
-
-		if *regEx != "" && !r.MatchString(address) {
-			isValid = false
-		}
-
-		return isValid
-	}
+	validateAddress := buildAddressValidator(*contain, *prefix, *suffix, *regEx, *strict)
 	if *number <= 0 {
 		*number = -1
 	}
@@ -142,33 +102,8 @@ func main() {
 	}
 
 	// Repository
-	var repo repository.Repository
-	switch {
-	case *dbPath != "":
-		db, err := gorm.Open(sqlite.Open("./db/"+*dbPath), &gorm.Config{
-			Logger:                 logger.Default.LogMode(logger.Silent),
-			DryRun:                 *isDryrun,
-			SkipDefaultTransaction: true,
-		})
-		if err != nil {
-			panic(err)
-		}
-
-		defer func() {
-			db, _ := db.DB()
-			db.Close()
-		}()
-
-		if !*isDryrun {
-			if err := db.AutoMigrate(&wallets.Wallet{}); err != nil {
-				panic(err)
-			}
-		}
-
-		repo = repository.NewGormRepository(db, uint64(*concurrency))
-	default:
-		repo = repository.NewInMemoryRepository()
-	}
+	repo, closeRepo := openRepository(*dbPath, *isDryrun, *concurrency)
+	defer closeRepo()
 
 	// Wallet generator
 	var walletGenerator wallets.Generator
@@ -211,7 +146,68 @@ func main() {
 	}
 }
 
-func loadPassphrases(flagValues []string, filePath string) ([]string, bool, error) {
+func buildAddressValidator(contain, prefix, suffix, regEx string, strict bool) func(string) bool {
+	r, err := regexp.Compile(regEx)
+	if err != nil {
+		panic(err)
+	}
+	contains := strings.Split(contain, ",")
+	normalizedPrefix := utils.Add0xPrefix(prefix)
+
+	return func(address string) bool {
+		if len(contains) > 0 {
+			cb := func(c string) bool {
+				return strings.Contains(address, c)
+			}
+			if strict && !utils.Have(contains, cb) {
+				return false
+			}
+			if !strict && !utils.Some(contains, cb) {
+				return false
+			}
+		}
+		if normalizedPrefix != "" && !strings.HasPrefix(address, normalizedPrefix) {
+			return false
+		}
+		if suffix != "" && !strings.HasSuffix(address, suffix) {
+			return false
+		}
+		if regEx != "" && !r.MatchString(address) {
+			return false
+		}
+		return true
+	}
+}
+
+func openRepository(dbPath string, isDryrun bool, concurrency int) (repo repository.Repository, cleanup func()) {
+	if dbPath == "" {
+		return repository.NewInMemoryRepository(), func() {}
+	}
+
+	db, err := gorm.Open(sqlite.Open("./db/"+dbPath), &gorm.Config{
+		Logger:                 logger.Default.LogMode(logger.Silent),
+		DryRun:                 isDryrun,
+		SkipDefaultTransaction: true,
+	})
+	if err != nil {
+		panic(err)
+	}
+
+	if !isDryrun {
+		if err := db.AutoMigrate(&wallets.Wallet{}); err != nil {
+			panic(err)
+		}
+	}
+
+	cleanup = func() {
+		if sqlDB, dbErr := db.DB(); dbErr == nil {
+			_ = sqlDB.Close()
+		}
+	}
+	return repository.NewGormRepository(db, uint64(concurrency)), cleanup
+}
+
+func loadPassphrases(flagValues []string, filePath string) (passphrases []string, hasCustom bool, err error) {
 	seen := make(map[string]struct{})
 	result := make([]string, 0, len(flagValues))
 	addUnique := func(p string) {
