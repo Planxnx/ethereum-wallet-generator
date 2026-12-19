@@ -70,61 +70,14 @@ func main() {
 	flag.Parse()
 
 	if *gpuList {
-		devices, err := gpu.ListDevices()
-		if err != nil {
-			log.Printf("GPU Error: %v", err)
-			return
-		}
-		fmt.Println("Available OpenCL GPU devices:")
-		for _, d := range devices {
-			fmt.Printf("  [%d] %s (%s) | Platform: %s | Compute Units: %d | Memory: %d MiB | %s\n",
-				d.Index, d.Name, d.Vendor, d.PlatformName, d.MaxComputeUnits, d.GlobalMemBytes/(1024*1024), d.Version)
-		}
+		printGPUDevices()
 		return
 	}
 
 	// Wallet Address Validator
-	r, err := regexp.Compile(*regEx)
-	if err != nil {
-		panic(err)
-	}
 	contains := strings.Split(*contain, ",")
 	*prefix = utils.Add0xPrefix(*prefix)
-	validateAddress := func(address string) bool {
-		isValid := true
-		if len(contains) > 0 {
-			cb := func(contain string) bool {
-				return strings.Contains(address, contain)
-			}
-			if *strict {
-				if !utils.Have(contains, cb) {
-					isValid = false
-				}
-			} else {
-				if !utils.Some(contains, cb) {
-					isValid = false
-				}
-			}
-		}
-
-		if *prefix != "" {
-			if !strings.HasPrefix(address, *prefix) {
-				isValid = false
-			}
-		}
-
-		if *suffix != "" {
-			if !strings.HasSuffix(address, *suffix) {
-				isValid = false
-			}
-		}
-
-		if *regEx != "" && !r.MatchString(address) {
-			isValid = false
-		}
-
-		return isValid
-	}
+	validateAddress := buildAddressValidator(contains, *prefix, *suffix, *regEx, *strict)
 	if *number <= 0 {
 		*number = -1
 	}
@@ -135,7 +88,7 @@ func main() {
 	// Initialize GPU engine (when requested) before starting the progress bar so device info prints cleanly.
 	var (
 		gpuEngine *gpu.Engine
-		gpuFilter gpu.Filter
+		gpuFilter *gpu.Filter
 	)
 	if *useGPU {
 		gpuEngine, gpuFilter = initGPUEngine(*gpuDevice, *mode, *prefix, *suffix, contains, *strict, *regEx)
@@ -153,39 +106,14 @@ func main() {
 	}
 
 	// Repository
-	var repo repository.Repository
-	switch {
-	case *dbPath != "":
-		db, err := gorm.Open(sqlite.Open("./db/"+*dbPath), &gorm.Config{
-			Logger:                 logger.Default.LogMode(logger.Silent),
-			DryRun:                 *isDryrun,
-			SkipDefaultTransaction: true,
-		})
-		if err != nil {
-			panic(err)
-		}
-
-		defer func() {
-			db, _ := db.DB()
-			db.Close()
-		}()
-
-		if !*isDryrun {
-			if err := db.AutoMigrate(&wallets.Wallet{}); err != nil {
-				panic(err)
-			}
-		}
-
-		repo = repository.NewGormRepository(db, uint64(*concurrency))
-	default:
-		repo = repository.NewInMemoryRepository()
-	}
+	repo, closeRepo := openRepository(*dbPath, *isDryrun, *concurrency)
+	defer closeRepo()
 
 	var generator runner
 	if gpuEngine != nil {
 		generator = generators.NewGPU(
 			repo,
-			generators.GPUConfig{
+			&generators.GPUConfig{
 				Engine:           gpuEngine,
 				Filter:           gpuFilter,
 				AddressValidator: validateAddress,
@@ -241,26 +169,98 @@ func main() {
 	}
 }
 
-func initGPUEngine(deviceIdx, mode int, prefix, suffix string, contains []string, strict bool, regEx string) (*gpu.Engine, gpu.Filter) {
+func printGPUDevices() {
+	devices, err := gpu.ListDevices()
+	if err != nil {
+		log.Printf("GPU Error: %v", err)
+		return
+	}
+	fmt.Println("Available OpenCL GPU devices:")
+	for _, d := range devices {
+		fmt.Printf("  [%d] %s (%s) | Platform: %s | Compute Units: %d | Memory: %d MiB | %s\n",
+			d.Index, d.Name, d.Vendor, d.PlatformName, d.MaxComputeUnits, d.GlobalMemBytes/(1024*1024), d.Version)
+	}
+}
+
+func buildAddressValidator(contains []string, prefix, suffix, regEx string, strict bool) func(string) bool {
+	r, err := regexp.Compile(regEx)
+	if err != nil {
+		panic(err)
+	}
+
+	return func(address string) bool {
+		if len(contains) > 0 {
+			cb := func(c string) bool {
+				return strings.Contains(address, c)
+			}
+			if strict && !utils.Have(contains, cb) {
+				return false
+			}
+			if !strict && !utils.Some(contains, cb) {
+				return false
+			}
+		}
+		if prefix != "" && !strings.HasPrefix(address, prefix) {
+			return false
+		}
+		if suffix != "" && !strings.HasSuffix(address, suffix) {
+			return false
+		}
+		if regEx != "" && !r.MatchString(address) {
+			return false
+		}
+		return true
+	}
+}
+
+func openRepository(dbPath string, isDryrun bool, concurrency int) (repo repository.Repository, cleanup func()) {
+	if dbPath == "" {
+		return repository.NewInMemoryRepository(), func() {}
+	}
+
+	db, err := gorm.Open(sqlite.Open("./db/"+dbPath), &gorm.Config{
+		Logger:                 logger.Default.LogMode(logger.Silent),
+		DryRun:                 isDryrun,
+		SkipDefaultTransaction: true,
+	})
+	if err != nil {
+		panic(err)
+	}
+
+	if !isDryrun {
+		if err := db.AutoMigrate(&wallets.Wallet{}); err != nil {
+			panic(err)
+		}
+	}
+
+	cleanup = func() {
+		if sqlDB, dbErr := db.DB(); dbErr == nil {
+			_ = sqlDB.Close()
+		}
+	}
+	return repository.NewGormRepository(db, uint64(concurrency)), cleanup
+}
+
+func initGPUEngine(deviceIdx, mode int, prefix, suffix string, contains []string, strict bool, regEx string) (*gpu.Engine, *gpu.Filter) {
 	filter, err := gpu.CompileFilter(prefix, suffix, contains, strict, regEx)
 	if err != nil {
 		log.Printf("GPU filter error (%v); falling back to CPU", err)
-		return nil, gpu.Filter{}
+		return nil, nil
 	}
 	if filter.NeedsCPUFallback {
 		log.Printf("GPU acceleration does not evaluate this regex or >%d contains patterns on-device; falling back to CPU", gpu.MaxContainsPatterns)
-		return nil, gpu.Filter{}
+		return nil, nil
 	}
 
 	eng, err := gpu.NewEngine(deviceIdx)
 	if err != nil {
 		log.Printf("GPU initialization failed (%v); falling back to CPU", err)
-		return nil, gpu.Filter{}
+		return nil, nil
 	}
 	if err := eng.PrepareMode(mode); err != nil {
 		eng.Close()
 		log.Printf("GPU kernel preparation failed (%v); falling back to CPU", err)
-		return nil, gpu.Filter{}
+		return nil, nil
 	}
 
 	fmt.Printf("Using GPU [%d]: %s (%d CUs, %d MiB)\n",

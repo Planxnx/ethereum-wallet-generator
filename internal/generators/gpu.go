@@ -18,7 +18,7 @@ import (
 // GPUConfig configures GPU-accelerated wallet generation.
 type GPUConfig struct {
 	Engine           *gpu.Engine
-	Filter           gpu.Filter
+	Filter           *gpu.Filter
 	AddressValidator func(address string) bool
 	ProgressBar      progressbar.ProgressBar
 	Mode             int
@@ -40,10 +40,10 @@ type GPUGenerator struct {
 }
 
 // NewGPU constructs a GPU-accelerated wallet generator.
-func NewGPU(repo repository.Repository, cfg GPUConfig) *GPUGenerator {
+func NewGPU(repo repository.Repository, cfg *GPUConfig) *GPUGenerator {
 	return &GPUGenerator{
 		repo:   repo,
-		config: cfg,
+		config: *cfg,
 	}
 }
 
@@ -122,6 +122,9 @@ func (g *GPUGenerator) Shutdown() error {
 }
 
 func (g *GPUGenerator) isUnfiltered() bool {
+	if g.config.Filter == nil {
+		return true
+	}
 	return len(g.config.Filter.PrefixNibbles) == 0 &&
 		len(g.config.Filter.SuffixNibbles) == 0 &&
 		len(g.config.Filter.Contains) == 0
@@ -147,19 +150,7 @@ func (g *GPUGenerator) handleCandidate(w *wallets.Wallet, resolvedCount *int64) 
 }
 
 func (g *GPUGenerator) runMode2(totalTried, resolvedCount *int64) error {
-	workItems := g.config.BatchSize
-	if workItems <= 0 {
-		workItems = g.config.Engine.RecommendedMode2WorkItems()
-	}
-	if g.config.Number > 0 && g.config.Number < workItems {
-		workItems = g.config.Number
-	}
-
-	unfilteredSave := g.isUnfiltered() && !g.config.DryRun
-	if unfilteredSave && workItems > gpu.DefaultMaxHitsPerBatch {
-		workItems = gpu.DefaultMaxHitsPerBatch
-	}
-
+	workItems := g.resolveMode2WorkItems()
 	baseKeys, err := gpu.GenerateRandomBaseKeys(workItems)
 	if err != nil {
 		return fmt.Errorf("failed to seed GPU base keys: %w", err)
@@ -171,46 +162,9 @@ func (g *GPUGenerator) runMode2(totalTried, resolvedCount *int64) error {
 	}
 	defer sess.Close()
 
+	unfilteredSave := g.isUnfiltered() && !g.config.DryRun
 	for !g.stopFlag.Load() && !g.limitReached(*resolvedCount) {
-		if g.config.Number >= 0 && *totalTried >= int64(g.config.Number) {
-			break
-		}
-
-		activeItems := workItems
-		steps := gpu.Mode2BatchSteps
-
-		if unfilteredSave {
-			// Ensure every unfiltered wallet fits inside the GPU hit buffer without drops.
-			maxBatch := gpu.DefaultMaxHitsPerBatch
-			if g.config.Limit > 0 {
-				remLimit := g.config.Limit - int(*resolvedCount)
-				if remLimit < maxBatch {
-					maxBatch = remLimit
-				}
-			}
-			if activeItems*steps > maxBatch {
-				if maxBatch < activeItems {
-					activeItems = maxBatch
-					steps = 1
-				} else {
-					steps = maxBatch / activeItems
-				}
-			}
-		}
-
-		if g.config.Number > 0 {
-			remaining := int64(g.config.Number) - *totalTried
-			if remaining <= 0 {
-				break
-			}
-			if remaining < int64(activeItems) {
-				activeItems = int(remaining)
-				steps = 1
-			} else if remaining < int64(activeItems*steps) {
-				steps = int(remaining / int64(activeItems))
-			}
-		}
-
+		activeItems, steps := g.mode2BatchShape(workItems, *totalTried, *resolvedCount, unfilteredSave)
 		if activeItems <= 0 || steps <= 0 {
 			break
 		}
@@ -226,25 +180,78 @@ func (g *GPUGenerator) runMode2(totalTried, resolvedCount *int64) error {
 			*resolvedCount += tried
 		}
 
-		for _, hit := range hits {
-			if int(hit.WorkItem) >= len(baseKeys) {
-				continue
-			}
-			w, recErr := gpu.ReconstructMode2Wallet(baseKeys[hit.WorkItem], hit.StepOffset)
-			if recErr != nil {
-				log.Printf("[ERROR] failed to reconstruct GPU wallet: %+v\n", recErr)
-				continue
-			}
-			if !g.handleCandidate(w, resolvedCount) {
-				break
-			}
-		}
-
+		g.processMode2Hits(baseKeys, hits, resolvedCount)
 		_ = g.config.ProgressBar.SetResolved(int(*resolvedCount))
 		_ = g.config.ProgressBar.Add(int(tried))
 	}
-
 	return nil
+}
+
+func (g *GPUGenerator) resolveMode2WorkItems() int {
+	workItems := g.config.BatchSize
+	if workItems <= 0 {
+		workItems = g.config.Engine.RecommendedMode2WorkItems()
+	}
+	if g.config.Number > 0 && g.config.Number < workItems {
+		workItems = g.config.Number
+	}
+	if g.isUnfiltered() && !g.config.DryRun && workItems > gpu.DefaultMaxHitsPerBatch {
+		workItems = gpu.DefaultMaxHitsPerBatch
+	}
+	return workItems
+}
+
+func (g *GPUGenerator) mode2BatchShape(workItems int, totalTried, resolved int64, unfilteredSave bool) (activeItems, steps int) {
+	if g.config.Number >= 0 && totalTried >= int64(g.config.Number) {
+		return 0, 0
+	}
+	activeItems = workItems
+	steps = gpu.Mode2BatchSteps
+
+	if unfilteredSave {
+		maxBatch := gpu.DefaultMaxHitsPerBatch
+		if g.config.Limit > 0 {
+			if remLimit := g.config.Limit - int(resolved); remLimit < maxBatch {
+				maxBatch = remLimit
+			}
+		}
+		activeItems, steps = clampProduct(activeItems, steps, maxBatch)
+	}
+
+	if g.config.Number > 0 {
+		remaining := int(int64(g.config.Number) - totalTried)
+		activeItems, steps = clampProduct(activeItems, steps, remaining)
+	}
+	return activeItems, steps
+}
+
+func clampProduct(items, steps, maxTotal int) (outItems, outSteps int) {
+	if maxTotal <= 0 {
+		return 0, 0
+	}
+	if items*steps <= maxTotal {
+		return items, steps
+	}
+	if maxTotal < items {
+		return maxTotal, 1
+	}
+	return items, maxTotal / items
+}
+
+func (g *GPUGenerator) processMode2Hits(baseKeys [][32]byte, hits []gpu.Mode2Hit, resolvedCount *int64) {
+	for _, hit := range hits {
+		if int(hit.WorkItem) >= len(baseKeys) {
+			continue
+		}
+		w, recErr := gpu.ReconstructMode2Wallet(baseKeys[hit.WorkItem], hit.StepOffset)
+		if recErr != nil {
+			log.Printf("[ERROR] failed to reconstruct GPU wallet: %+v\n", recErr)
+			continue
+		}
+		if !g.handleCandidate(w, resolvedCount) {
+			return
+		}
+	}
 }
 
 func (g *GPUGenerator) runMode1(totalTried, resolvedCount *int64) error {
@@ -253,36 +260,12 @@ func (g *GPUGenerator) runMode1(totalTried, resolvedCount *int64) error {
 		bits = wallets.DefaultMnemonicBits
 	}
 	entBytes := bits / 8
-
-	batchSize := g.config.BatchSize
-	if batchSize <= 0 {
-		batchSize = g.config.Engine.RecommendedMode1BatchSize()
-	}
-
 	unfilteredSave := g.isUnfiltered() && !g.config.DryRun
-	if unfilteredSave && batchSize > gpu.DefaultMaxHitsPerBatch {
-		batchSize = gpu.DefaultMaxHitsPerBatch
-	}
-
+	batchSize := g.resolveMode1BatchSize(unfilteredSave)
 	entropies := make([]byte, batchSize*entBytes)
 
 	for !g.stopFlag.Load() && !g.limitReached(*resolvedCount) {
-		count := batchSize
-		if g.config.Number > 0 {
-			remaining := int64(g.config.Number) - *totalTried
-			if remaining <= 0 {
-				break
-			}
-			if remaining < int64(count) {
-				count = int(remaining)
-			}
-		}
-		if unfilteredSave && g.config.Limit > 0 {
-			remLimit := g.config.Limit - int(*resolvedCount)
-			if remLimit < count {
-				count = remLimit
-			}
-		}
+		count := g.mode1BatchCount(batchSize, *totalTried, *resolvedCount, unfilteredSave)
 		if count <= 0 {
 			break
 		}
@@ -303,24 +286,56 @@ func (g *GPUGenerator) runMode1(totalTried, resolvedCount *int64) error {
 			*resolvedCount += tried
 		}
 
-		for _, idx := range hits {
-			off := int(idx) * entBytes
-			if off+entBytes > len(slice) {
-				continue
-			}
-			w, recErr := gpu.ReconstructMode1Wallet(slice[off:off+entBytes], bits)
-			if recErr != nil {
-				log.Printf("[ERROR] failed to reconstruct GPU mnemonic wallet: %+v\n", recErr)
-				continue
-			}
-			if !g.handleCandidate(w, resolvedCount) {
-				break
-			}
-		}
-
+		g.processMode1Hits(slice, bits, entBytes, hits, resolvedCount)
 		_ = g.config.ProgressBar.SetResolved(int(*resolvedCount))
 		_ = g.config.ProgressBar.Add(count)
 	}
-
 	return nil
+}
+
+func (g *GPUGenerator) resolveMode1BatchSize(unfilteredSave bool) int {
+	batchSize := g.config.BatchSize
+	if batchSize <= 0 {
+		batchSize = g.config.Engine.RecommendedMode1BatchSize()
+	}
+	if unfilteredSave && batchSize > gpu.DefaultMaxHitsPerBatch {
+		batchSize = gpu.DefaultMaxHitsPerBatch
+	}
+	return batchSize
+}
+
+func (g *GPUGenerator) mode1BatchCount(batchSize int, totalTried, resolved int64, unfilteredSave bool) int {
+	count := batchSize
+	if g.config.Number > 0 {
+		remaining := int64(g.config.Number) - totalTried
+		if remaining <= 0 {
+			return 0
+		}
+		if remaining < int64(count) {
+			count = int(remaining)
+		}
+	}
+	if unfilteredSave && g.config.Limit > 0 {
+		if remLimit := g.config.Limit - int(resolved); remLimit < count {
+			count = remLimit
+		}
+	}
+	return count
+}
+
+func (g *GPUGenerator) processMode1Hits(slice []byte, bits, entBytes int, hits []uint32, resolvedCount *int64) {
+	for _, idx := range hits {
+		off := int(idx) * entBytes
+		if off+entBytes > len(slice) {
+			continue
+		}
+		w, recErr := gpu.ReconstructMode1Wallet(slice[off:off+entBytes], bits)
+		if recErr != nil {
+			log.Printf("[ERROR] failed to reconstruct GPU mnemonic wallet: %+v\n", recErr)
+			continue
+		}
+		if !g.handleCandidate(w, resolvedCount) {
+			return
+		}
+	}
 }

@@ -51,7 +51,7 @@ func TestGPUGeneratorMode2AndMode1(t *testing.T) {
 		filter, fErr := gpu.CompileFilter("0x00", "", nil, false, "")
 		require.NoError(t, fErr)
 
-		gen := NewGPU(repo, GPUConfig{
+		gen := NewGPU(repo, &GPUConfig{
 			Engine: eng,
 			Filter: filter,
 			AddressValidator: func(addr string) bool {
@@ -84,7 +84,7 @@ func TestGPUGeneratorMode2AndMode1(t *testing.T) {
 		filter, fErr := gpu.CompileFilter("0x", "", nil, false, "")
 		require.NoError(t, fErr)
 
-		gen := NewGPU(repo, GPUConfig{
+		gen := NewGPU(repo, &GPUConfig{
 			Engine:      eng,
 			Filter:      filter,
 			ProgressBar: bar,
@@ -105,7 +105,7 @@ func TestGPUGeneratorMode2AndMode1(t *testing.T) {
 		filter, fErr := gpu.CompileFilter("0x0", "", nil, false, "")
 		require.NoError(t, fErr)
 
-		gen := NewGPU(repo, GPUConfig{
+		gen := NewGPU(repo, &GPUConfig{
 			Engine: eng,
 			Filter: filter,
 			AddressValidator: func(addr string) bool {

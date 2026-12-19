@@ -28,80 +28,56 @@ const (
 )
 
 // CompileFilter converts CLI vanity filter inputs into a GPU-ready Filter.
-func CompileFilter(prefix, suffix string, contains []string, strict bool, regexStr string) (Filter, error) {
-	cleanPrefix := strings.TrimPrefix(strings.TrimPrefix(prefix, "0x"), "0X")
-	cleanSuffix := suffix
-
-	if regexStr != "" && !hasTopLevelAlternation(regexStr) {
-		if hint := extractRegexPrefixHint(regexStr); len(hint) > len(cleanPrefix) {
-			if cleanPrefix == "" || strings.HasPrefix(hint, cleanPrefix) {
-				cleanPrefix = hint
-			}
-		}
-		if hint := extractRegexSuffixHint(regexStr); len(hint) > len(cleanSuffix) {
-			if cleanSuffix == "" || strings.HasSuffix(hint, cleanSuffix) {
-				cleanSuffix = hint
-			}
-		}
-	}
+func CompileFilter(prefix, suffix string, contains []string, strict bool, regexStr string) (*Filter, error) {
+	cleanPrefix, cleanSuffix := applyRegexHints(
+		strings.TrimPrefix(strings.TrimPrefix(prefix, "0x"), "0X"),
+		suffix,
+		regexStr,
+	)
 
 	prefixNibbles, err := parseLowerHexNibbles(cleanPrefix)
 	if err != nil {
-		return Filter{}, fmt.Errorf("invalid prefix %q: %w", prefix, err)
+		return nil, fmt.Errorf("invalid prefix %q: %w", prefix, err)
 	}
 	suffixNibbles, err := parseLowerHexNibbles(cleanSuffix)
 	if err != nil {
-		return Filter{}, fmt.Errorf("invalid suffix %q: %w", suffix, err)
+		return nil, fmt.Errorf("invalid suffix %q: %w", suffix, err)
 	}
 
-	cleanContains := make([]string, 0, len(contains))
-	for _, c := range contains {
-		if c == "" {
-			continue
-		}
-		cleanContains = append(cleanContains, c)
-	}
-
-	f := Filter{
+	cleanContains := filterNonEmptyStrings(contains)
+	f := &Filter{
 		PrefixNibbles: prefixNibbles,
 		SuffixNibbles: suffixNibbles,
 		Contains:      cleanContains,
 		Strict:        strict,
 	}
-
-	if len(cleanContains) > MaxContainsPatterns {
-		f.NeedsCPUFallback = true
-	}
-	for _, c := range cleanContains {
-		if len(c) > MaxPatternLen {
-			f.NeedsCPUFallback = true
-			break
-		}
-	}
-	if regexStr != "" && len(f.PrefixNibbles) == 0 && len(f.SuffixNibbles) == 0 && len(f.Contains) == 0 {
-		f.NeedsCPUFallback = true
-	}
-
+	f.NeedsCPUFallback = requiresCPUFallback(f, regexStr)
 	return f, nil
 }
 
 // Pack serializes the Filter into the exact 784-byte layout expected by OpenCL FilterConfig.
-func (f Filter) Pack() []byte {
+func (f *Filter) Pack() []byte {
 	buf := make([]byte, FilterBufferSize)
+	if f == nil {
+		return buf
+	}
 	copy(buf[0:40], f.PrefixNibbles)
 	copy(buf[40:80], f.SuffixNibbles)
 
+	containsArea := buf[80 : 80+MaxContainsPatterns*MaxPatternLen]
+	lensArea := buf[752 : 752+MaxContainsPatterns]
+
 	count := len(f.Contains)
-	if count > MaxContainsPatterns {
-		count = MaxContainsPatterns
+	if count > len(lensArea) {
+		count = len(lensArea)
 	}
 	for i := 0; i < count; i++ {
 		p := f.Contains[i]
 		if len(p) > MaxPatternLen {
 			p = p[:MaxPatternLen]
 		}
-		copy(buf[80+i*MaxPatternLen:80+i*MaxPatternLen+len(p)], p)
-		buf[752+i] = byte(len(p))
+		copy(containsArea[i*MaxPatternLen:i*MaxPatternLen+len(p)], p)
+		lensArea[i] = byte(len(p))
 	}
 
 	binary.LittleEndian.PutUint32(buf[768:772], uint32(len(f.PrefixNibbles)))
@@ -114,7 +90,7 @@ func (f Filter) Pack() []byte {
 }
 
 // MatchesBytes evaluates the filter against a raw 20-byte Ethereum address (Go reference for GPU matcher).
-func (f Filter) MatchesBytes(addr [20]byte) bool {
+func (f *Filter) MatchesBytes(addr [20]byte) bool {
 	for i, want := range f.PrefixNibbles {
 		if nibbleAt(addr, i) != want {
 			return false
@@ -145,6 +121,46 @@ func (f Filter) MatchesBytes(addr [20]byte) bool {
 		}
 	}
 	return false
+}
+
+func applyRegexHints(prefix, suffix, regexStr string) (outPrefix, outSuffix string) {
+	outPrefix, outSuffix = prefix, suffix
+	if regexStr == "" || hasTopLevelAlternation(regexStr) {
+		return outPrefix, outSuffix
+	}
+	if hint := extractRegexPrefixHint(regexStr); len(hint) > len(outPrefix) {
+		if outPrefix == "" || strings.HasPrefix(hint, outPrefix) {
+			outPrefix = hint
+		}
+	}
+	if hint := extractRegexSuffixHint(regexStr); len(hint) > len(outSuffix) {
+		if outSuffix == "" || strings.HasSuffix(hint, outSuffix) {
+			outSuffix = hint
+		}
+	}
+	return outPrefix, outSuffix
+}
+
+func filterNonEmptyStrings(items []string) []string {
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		if item != "" {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+func requiresCPUFallback(f *Filter, regexStr string) bool {
+	if len(f.Contains) > MaxContainsPatterns {
+		return true
+	}
+	for _, c := range f.Contains {
+		if len(c) > MaxPatternLen {
+			return true
+		}
+	}
+	return regexStr != "" && len(f.PrefixNibbles) == 0 && len(f.SuffixNibbles) == 0 && len(f.Contains) == 0
 }
 
 func nibbleAt(addr [20]byte, idx int) byte {

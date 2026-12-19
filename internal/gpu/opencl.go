@@ -1,3 +1,4 @@
+// Package gpu implements cross-platform, zero-CGO OpenCL GPU acceleration for Ethereum vanity wallet generation.
 package gpu
 
 import (
@@ -26,6 +27,12 @@ type DeviceInfo struct {
 }
 
 type clCallFunc func(args ...uintptr) uintptr
+
+type clArg struct {
+	isUint32 bool
+	memVal   uintptr
+	u32Val   uint32
+}
 
 type clAPI struct {
 	getPlatformIDs          clCallFunc
@@ -87,6 +94,27 @@ var (
 	openCLOnce sync.Once
 	openCLAPI  *clAPI
 	openCLErr  error
+
+	clErrorNames = map[int32]string{
+		0:     "CL_SUCCESS",
+		-1:    "CL_DEVICE_NOT_FOUND (-1)",
+		-2:    "CL_DEVICE_NOT_AVAILABLE (-2)",
+		-4:    "CL_MEM_OBJECT_ALLOCATION_FAILURE (-4)",
+		-5:    "CL_OUT_OF_RESOURCES (-5)",
+		-6:    "CL_OUT_OF_HOST_MEMORY (-6)",
+		-11:   "CL_BUILD_PROGRAM_FAILURE (-11)",
+		-30:   "CL_INVALID_VALUE (-30)",
+		-33:   "CL_INVALID_DEVICE (-33)",
+		-38:   "CL_INVALID_MEM_OBJECT (-38)",
+		-45:   "CL_INVALID_PROGRAM_EXECUTABLE (-45)",
+		-46:   "CL_INVALID_KERNEL_NAME (-46)",
+		-49:   "CL_INVALID_ARG_INDEX (-49)",
+		-50:   "CL_INVALID_ARG_VALUE (-50)",
+		-51:   "CL_INVALID_ARG_SIZE (-51)",
+		-52:   "CL_INVALID_KERNEL_ARGS (-52)",
+		-54:   "CL_INVALID_WORK_GROUP_SIZE (-54)",
+		-1001: "CL_PLATFORM_NOT_FOUND_KHR (-1001)",
+	}
 )
 
 func loadOpenCL() (*clAPI, error) {
@@ -367,7 +395,31 @@ func (api *clAPI) setKernelArgUint32(kernel uintptr, idx, val uint32) error {
 	return nil
 }
 
-func (api *clAPI) enqueue1D(queue, kernel uintptr, globalSize uintptr) error {
+func clMemArg(mem uintptr) clArg {
+	return clArg{memVal: mem}
+}
+
+func clU32Arg(val uint32) clArg {
+	return clArg{isUint32: true, u32Val: val}
+}
+
+func (api *clAPI) setKernelArgs(kernel uintptr, args ...clArg) error {
+	for i, arg := range args {
+		idx := uint32(i)
+		if arg.isUint32 {
+			if err := api.setKernelArgUint32(kernel, idx, arg.u32Val); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := api.setKernelArgMem(kernel, idx, arg.memVal); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (api *clAPI) enqueue1D(queue, kernel, globalSize uintptr) error {
 	rc := int32(api.enqueueNDRangeKernel(
 		queue, kernel, 1, 0,
 		uintptr(unsafe.Pointer(&globalSize)), //nolint:gosec // OpenCL C FFI
@@ -381,44 +433,8 @@ func (api *clAPI) enqueue1D(queue, kernel uintptr, globalSize uintptr) error {
 }
 
 func clErrMsg(code int32) string {
-	switch code {
-	case 0:
-		return "CL_SUCCESS"
-	case -1:
-		return "CL_DEVICE_NOT_FOUND (-1)"
-	case -2:
-		return "CL_DEVICE_NOT_AVAILABLE (-2)"
-	case -4:
-		return "CL_MEM_OBJECT_ALLOCATION_FAILURE (-4)"
-	case -5:
-		return "CL_OUT_OF_RESOURCES (-5)"
-	case -6:
-		return "CL_OUT_OF_HOST_MEMORY (-6)"
-	case -11:
-		return "CL_BUILD_PROGRAM_FAILURE (-11)"
-	case -30:
-		return "CL_INVALID_VALUE (-30)"
-	case -33:
-		return "CL_INVALID_DEVICE (-33)"
-	case -38:
-		return "CL_INVALID_MEM_OBJECT (-38)"
-	case -45:
-		return "CL_INVALID_PROGRAM_EXECUTABLE (-45)"
-	case -46:
-		return "CL_INVALID_KERNEL_NAME (-46)"
-	case -49:
-		return "CL_INVALID_ARG_INDEX (-49)"
-	case -50:
-		return "CL_INVALID_ARG_VALUE (-50)"
-	case -51:
-		return "CL_INVALID_ARG_SIZE (-51)"
-	case -52:
-		return "CL_INVALID_KERNEL_ARGS (-52)"
-	case -54:
-		return "CL_INVALID_WORK_GROUP_SIZE (-54)"
-	case -1001:
-		return "CL_PLATFORM_NOT_FOUND_KHR (-1001)"
-	default:
-		return fmt.Sprintf("CL_ERROR(%d)", code)
+	if msg, ok := clErrorNames[code]; ok {
+		return msg
 	}
+	return fmt.Sprintf("CL_ERROR(%d)", code)
 }

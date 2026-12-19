@@ -320,7 +320,7 @@ func (e *Engine) Close() {
 }
 
 // NewMode2Session initializes GPU points P_0 = k_0 * G for each CSPRNG base private key.
-func (e *Engine) NewMode2Session(baseKeys [][32]byte, filter Filter, dryRun bool) (*Mode2Session, error) {
+func (e *Engine) NewMode2Session(baseKeys [][32]byte, filter *Filter, dryRun bool) (*Mode2Session, error) {
 	if len(baseKeys) == 0 {
 		return nil, errors.New("baseKeys must not be empty")
 	}
@@ -329,10 +329,7 @@ func (e *Engine) NewMode2Session(baseKeys [][32]byte, filter Filter, dryRun bool
 	}
 
 	numItems := uint32(len(baseKeys))
-	rawKeys := make([]byte, len(baseKeys)*32)
-	for i := range baseKeys {
-		copy(rawKeys[i*32:(i+1)*32], baseKeys[i][:])
-	}
+	rawKeys := flattenKeys(baseKeys)
 
 	bufKeys, err := e.api.createBufferBytes(e.ctx, clMemReadOnly|clMemCopyHostPtr, len(rawKeys), rawKeys)
 	if err != nil {
@@ -340,6 +337,35 @@ func (e *Engine) NewMode2Session(baseKeys [][32]byte, filter Filter, dryRun bool
 	}
 	defer func() { _ = e.api.releaseMemObject(bufKeys) }()
 
+	sess, err := e.allocMode2Session(numItems, filter, dryRun)
+	if err != nil {
+		return nil, err
+	}
+
+	err = e.api.setKernelArgs(
+		e.kInitPrivKey,
+		clMemArg(bufKeys),
+		clMemArg(e.bufGTable),
+		clMemArg(sess.bufPoints),
+		clU32Arg(numItems),
+	)
+	if err != nil {
+		sess.Close()
+		return nil, err
+	}
+	if err := e.api.enqueue1D(e.queue, e.kInitPrivKey, uintptr(numItems)); err != nil {
+		sess.Close()
+		return nil, err
+	}
+	if rc := int32(e.api.finish(e.queue)); rc != clSuccess {
+		sess.Close()
+		return nil, fmt.Errorf("clFinish(init_privkey_points) failed: %s", clErrMsg(rc))
+	}
+
+	return sess, nil
+}
+
+func (e *Engine) allocMode2Session(numItems uint32, filter *Filter, dryRun bool) (*Mode2Session, error) {
 	sess := &Mode2Session{
 		eng:      e,
 		numItems: numItems,
@@ -349,7 +375,8 @@ func (e *Engine) NewMode2Session(baseKeys [][32]byte, filter Filter, dryRun bool
 		sess.dryRun = 1
 	}
 
-	sess.bufPoints, err = e.api.createBufferBytes(e.ctx, clMemReadWrite, len(baseKeys)*64, nil)
+	var err error
+	sess.bufPoints, err = e.api.createBufferBytes(e.ctx, clMemReadWrite, int(numItems)*64, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -372,34 +399,15 @@ func (e *Engine) NewMode2Session(baseKeys [][32]byte, filter Filter, dryRun bool
 		sess.Close()
 		return nil, err
 	}
-
-	// Compute initial P_0 = k_0 * G on GPU.
-	if err := e.api.setKernelArgMem(e.kInitPrivKey, 0, bufKeys); err != nil {
-		sess.Close()
-		return nil, err
-	}
-	if err := e.api.setKernelArgMem(e.kInitPrivKey, 1, e.bufGTable); err != nil {
-		sess.Close()
-		return nil, err
-	}
-	if err := e.api.setKernelArgMem(e.kInitPrivKey, 2, sess.bufPoints); err != nil {
-		sess.Close()
-		return nil, err
-	}
-	if err := e.api.setKernelArgUint32(e.kInitPrivKey, 3, numItems); err != nil {
-		sess.Close()
-		return nil, err
-	}
-	if err := e.api.enqueue1D(e.queue, e.kInitPrivKey, uintptr(numItems)); err != nil {
-		sess.Close()
-		return nil, err
-	}
-	if rc := int32(e.api.finish(e.queue)); rc != clSuccess {
-		sess.Close()
-		return nil, fmt.Errorf("clFinish(init_privkey_points) failed: %s", clErrMsg(rc))
-	}
-
 	return sess, nil
+}
+
+func flattenKeys(keys [][32]byte) []byte {
+	raw := make([]byte, len(keys)*32)
+	for i := range keys {
+		copy(raw[i*32:(i+1)*32], keys[i][:])
+	}
+	return raw
 }
 
 // RunRound evaluates up to stepsCount (1..Mode2BatchSteps) sequential private keys for activeItems work-items
@@ -416,41 +424,26 @@ func (s *Mode2Session) RunRound(activeItems, stepsCount uint32) ([]Mode2Hit, err
 	}
 
 	api := s.eng.api
-	zero := make([]byte, 4)
-	if err := api.writeBufferBytes(s.eng.queue, s.bufHitCount, zero); err != nil {
+	if err := api.writeBufferBytes(s.eng.queue, s.bufHitCount, make([]byte, 4)); err != nil {
 		return nil, err
 	}
 
-	k := s.eng.kSearchPrivKey
-	if err := api.setKernelArgMem(k, 0, s.bufPoints); err != nil {
+	err := api.setKernelArgs(
+		s.eng.kSearchPrivKey,
+		clMemArg(s.bufPoints),
+		clMemArg(s.eng.bufGTable),
+		clMemArg(s.bufFilter),
+		clMemArg(s.bufHits),
+		clMemArg(s.bufHitCount),
+		clU32Arg(s.maxHits),
+		clU32Arg(activeItems),
+		clU32Arg(stepsCount),
+		clU32Arg(s.dryRun),
+	)
+	if err != nil {
 		return nil, err
 	}
-	if err := api.setKernelArgMem(k, 1, s.eng.bufGTable); err != nil {
-		return nil, err
-	}
-	if err := api.setKernelArgMem(k, 2, s.bufFilter); err != nil {
-		return nil, err
-	}
-	if err := api.setKernelArgMem(k, 3, s.bufHits); err != nil {
-		return nil, err
-	}
-	if err := api.setKernelArgMem(k, 4, s.bufHitCount); err != nil {
-		return nil, err
-	}
-	if err := api.setKernelArgUint32(k, 5, s.maxHits); err != nil {
-		return nil, err
-	}
-	if err := api.setKernelArgUint32(k, 6, activeItems); err != nil {
-		return nil, err
-	}
-	if err := api.setKernelArgUint32(k, 7, stepsCount); err != nil {
-		return nil, err
-	}
-	if err := api.setKernelArgUint32(k, 8, s.dryRun); err != nil {
-		return nil, err
-	}
-
-	if err := api.enqueue1D(s.eng.queue, k, uintptr(activeItems)); err != nil {
+	if err := api.enqueue1D(s.eng.queue, s.eng.kSearchPrivKey, uintptr(activeItems)); err != nil {
 		return nil, err
 	}
 	if rc := int32(api.finish(s.eng.queue)); rc != clSuccess {
@@ -459,11 +452,14 @@ func (s *Mode2Session) RunRound(activeItems, stepsCount uint32) ([]Mode2Hit, err
 
 	baseOffset := s.roundOffset
 	s.roundOffset += Mode2BatchSteps
-
 	if s.dryRun != 0 {
 		return nil, nil
 	}
+	return s.readHits(baseOffset)
+}
 
+func (s *Mode2Session) readHits(baseOffset uint64) ([]Mode2Hit, error) {
+	api := s.eng.api
 	countBuf := make([]byte, 4)
 	if err := api.readBufferBytes(s.eng.queue, s.bufHitCount, countBuf); err != nil {
 		return nil, err
@@ -518,7 +514,7 @@ func (s *Mode2Session) Close() {
 
 // SearchMode1Batch runs BIP-39 + BIP-44 (m/44'/60'/0'/0/0) derivation and vanity filtering on GPU.
 // entropies must contain numItems * (bitSize/8) bytes where bitSize is 128 or 256.
-func (e *Engine) SearchMode1Batch(entropies []byte, bitSize int, filter Filter, dryRun bool) ([]uint32, error) {
+func (e *Engine) SearchMode1Batch(entropies []byte, bitSize int, filter *Filter, dryRun bool) ([]uint32, error) {
 	if err := e.ensureMode1Program(); err != nil {
 		return nil, err
 	}
@@ -531,26 +527,7 @@ func (e *Engine) SearchMode1Batch(entropies []byte, bitSize int, filter Filter, 
 	}
 	numItems := uint32(len(entropies) / entBytes)
 
-	if len(entropies) > e.m1EntropyCap {
-		if e.m1EntropyBuf != 0 {
-			_ = e.api.releaseMemObject(e.m1EntropyBuf)
-			e.m1EntropyBuf = 0
-		}
-		var err error
-		e.m1EntropyBuf, err = e.api.createBufferBytes(e.ctx, clMemReadOnly, len(entropies), nil)
-		if err != nil {
-			return nil, err
-		}
-		e.m1EntropyCap = len(entropies)
-	}
-
-	if err := e.api.writeBufferBytes(e.queue, e.m1EntropyBuf, entropies); err != nil {
-		return nil, err
-	}
-	if err := e.api.writeBufferBytes(e.queue, e.m1FilterBuf, filter.Pack()); err != nil {
-		return nil, err
-	}
-	if err := e.api.writeBufferBytes(e.queue, e.m1HitCountBuf, make([]byte, 4)); err != nil {
+	if err := e.prepareMode1Inputs(entropies, filter); err != nil {
 		return nil, err
 	}
 
@@ -559,42 +536,24 @@ func (e *Engine) SearchMode1Batch(entropies []byte, bitSize int, filter Filter, 
 		dryFlag = 1
 	}
 
-	k := e.kSearchMnem
-	if err := e.api.setKernelArgMem(k, 0, e.m1EntropyBuf); err != nil {
+	err := e.api.setKernelArgs(
+		e.kSearchMnem,
+		clMemArg(e.m1EntropyBuf),
+		clMemArg(e.bufWordChars),
+		clMemArg(e.bufWordLens),
+		clMemArg(e.bufGTable),
+		clMemArg(e.m1FilterBuf),
+		clMemArg(e.m1HitsBuf),
+		clMemArg(e.m1HitCountBuf),
+		clU32Arg(e.m1MaxHits),
+		clU32Arg(numItems),
+		clU32Arg(uint32(entBytes)),
+		clU32Arg(dryFlag),
+	)
+	if err != nil {
 		return nil, err
 	}
-	if err := e.api.setKernelArgMem(k, 1, e.bufWordChars); err != nil {
-		return nil, err
-	}
-	if err := e.api.setKernelArgMem(k, 2, e.bufWordLens); err != nil {
-		return nil, err
-	}
-	if err := e.api.setKernelArgMem(k, 3, e.bufGTable); err != nil {
-		return nil, err
-	}
-	if err := e.api.setKernelArgMem(k, 4, e.m1FilterBuf); err != nil {
-		return nil, err
-	}
-	if err := e.api.setKernelArgMem(k, 5, e.m1HitsBuf); err != nil {
-		return nil, err
-	}
-	if err := e.api.setKernelArgMem(k, 6, e.m1HitCountBuf); err != nil {
-		return nil, err
-	}
-	if err := e.api.setKernelArgUint32(k, 7, e.m1MaxHits); err != nil {
-		return nil, err
-	}
-	if err := e.api.setKernelArgUint32(k, 8, numItems); err != nil {
-		return nil, err
-	}
-	if err := e.api.setKernelArgUint32(k, 9, uint32(entBytes)); err != nil {
-		return nil, err
-	}
-	if err := e.api.setKernelArgUint32(k, 10, dryFlag); err != nil {
-		return nil, err
-	}
-
-	if err := e.api.enqueue1D(e.queue, k, uintptr(numItems)); err != nil {
+	if err := e.api.enqueue1D(e.queue, e.kSearchMnem, uintptr(numItems)); err != nil {
 		return nil, err
 	}
 	if rc := int32(e.api.finish(e.queue)); rc != clSuccess {
@@ -604,7 +563,32 @@ func (e *Engine) SearchMode1Batch(entropies []byte, bitSize int, filter Filter, 
 	if dryRun {
 		return nil, nil
 	}
+	return e.readMode1Hits()
+}
 
+func (e *Engine) prepareMode1Inputs(entropies []byte, filter *Filter) error {
+	if len(entropies) > e.m1EntropyCap {
+		if e.m1EntropyBuf != 0 {
+			_ = e.api.releaseMemObject(e.m1EntropyBuf)
+			e.m1EntropyBuf = 0
+		}
+		var err error
+		e.m1EntropyBuf, err = e.api.createBufferBytes(e.ctx, clMemReadOnly, len(entropies), nil)
+		if err != nil {
+			return err
+		}
+		e.m1EntropyCap = len(entropies)
+	}
+	if err := e.api.writeBufferBytes(e.queue, e.m1EntropyBuf, entropies); err != nil {
+		return err
+	}
+	if err := e.api.writeBufferBytes(e.queue, e.m1FilterBuf, filter.Pack()); err != nil {
+		return err
+	}
+	return e.api.writeBufferBytes(e.queue, e.m1HitCountBuf, make([]byte, 4))
+}
+
+func (e *Engine) readMode1Hits() ([]uint32, error) {
 	countBuf := make([]byte, 4)
 	if err := e.api.readBufferBytes(e.queue, e.m1HitCountBuf, countBuf); err != nil {
 		return nil, err
@@ -741,19 +725,22 @@ func writeAffinePoint(dst []byte, x, y *big.Int) {
 	}
 }
 
-func precomputedWordlist() ([]byte, []byte) {
+func precomputedWordlist() (chars, lens []byte) {
 	wordlistOnce.Do(func() {
-		chars := make([]byte, 2048*8)
-		lens := make([]byte, 2048)
-		for i, w := range bip39.Words {
-			if i >= 2048 {
-				break
-			}
-			copy(chars[i*8:i*8+len(w)], w)
-			lens[i] = byte(len(w))
+		const wordCount = 2048
+		c := make([]byte, wordCount*8)
+		l := make([]byte, wordCount)
+		limit := len(bip39.Words)
+		if limit > len(l) {
+			limit = len(l)
 		}
-		wordCharsData = chars
-		wordLensData = lens
+		for i := 0; i < limit; i++ {
+			w := bip39.Words[i]
+			copy(c[i*8:i*8+8], w)
+			l[i] = byte(len(w))
+		}
+		wordCharsData = c
+		wordLensData = l
 	})
 	return wordCharsData, wordLensData
 }
