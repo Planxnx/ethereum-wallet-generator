@@ -16,6 +16,7 @@ import (
 
 	"github.com/pkg/errors"
 	"golang.org/x/crypto/pbkdf2"
+	"golang.org/x/text/unicode/norm"
 )
 
 var (
@@ -86,9 +87,16 @@ func NewMnemonic(entropy []byte) (string, error) {
 }
 
 // NewSeed creates a hashed seed output given a provided string and password.
+// Both mnemonic and password are normalized using UTF-8 NFKD per BIP-39.
 // No checking is performed to validate that the string provided is a valid mnemonic.
 func NewSeed(mnemonic, password string) []byte {
-	return pbkdf2.Key([]byte(mnemonic), []byte("mnemonic"+password), 2048, 64, sha512.New)
+	return pbkdf2.Key(
+		[]byte(norm.NFKD.String(mnemonic)),
+		[]byte("mnemonic"+norm.NFKD.String(password)),
+		2048,
+		64,
+		sha512.New,
+	)
 }
 
 // Appends to data the first (len(data) / 32)bits of the result of sha256(data)

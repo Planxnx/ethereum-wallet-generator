@@ -20,6 +20,7 @@ type (
 		Address    string
 		PrivateKey string
 		Mnemonic   string
+		Passphrase string
 		HDPath     string
 		gorm.Model
 		Bits int

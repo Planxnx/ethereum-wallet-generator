@@ -1,12 +1,15 @@
 package main
 
 import (
+	"bufio"
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"syscall"
@@ -22,6 +25,17 @@ import (
 	"github.com/planxnx/ethereum-wallet-generator/wallets"
 )
 
+type stringSliceFlag []string
+
+func (s *stringSliceFlag) String() string {
+	return strings.Join(*s, ",")
+}
+
+func (s *stringSliceFlag) Set(value string) error {
+	*s = append(*s, value)
+	return nil
+}
+
 func init() {
 	if _, err := os.Stat("db"); os.IsNotExist(err) {
 		if err := os.Mkdir("db", 0o750); err != nil {
@@ -31,15 +45,6 @@ func init() {
 }
 
 func main() {
-	// Context with gracefully shutdown signal
-	ctx, stop := signal.NotifyContext(context.Background(),
-		syscall.SIGHUP,  // kill -SIGHUP XXXX
-		syscall.SIGINT,  // kill -SIGINT XXXX or Ctrl+c
-		syscall.SIGQUIT, // kill -SIGQUIT XXXX
-		syscall.SIGTERM, // kill -SIGTERM XXXX
-	)
-	defer stop()
-
 	fmt.Println("===============ETH Wallet Generator===============")
 	fmt.Println(" ")
 
@@ -57,50 +62,30 @@ func main() {
 	isDryrun := flag.Bool("dryrun", false, "generate wallet without a result (used for benchmark speed)")
 	isCompatible := flag.Bool("compatible", false, "logging compatible mode (turn this on to fix logging glitch)")
 	mode := flag.Int("mode", 1, "wallet generate mode [1: normal mode, 2: only private key mode(generate only privatekey, this fastest mode)]")
+	var passphraseFlags stringSliceFlag
+	flag.Var(&passphraseFlags, "passphrase", "BIP-39 passphrase(s) for wallet generation (comma-separated or repeat flag for multiple passphrases; mode 1 only)")
+	passphraseFile := flag.String("passphrase-file", "", "path to file containing BIP-39 passphrases, one per line (mode 1 only)")
 	flag.Parse()
 
-	// Wallet Address Validator
-	r, err := regexp.Compile(*regEx)
+	passphrases, hasCustomPassphrase, err := loadPassphrases(passphraseFlags, *passphraseFile)
 	if err != nil {
-		panic(err)
+		log.Fatalf("Passphrase Error: %v", err)
 	}
-	contains := strings.Split(*contain, ",")
-	*prefix = utils.Add0xPrefix(*prefix)
-	validateAddress := func(address string) bool {
-		isValid := true
-		if len(contains) > 0 {
-			cb := func(contain string) bool {
-				return strings.Contains(address, contain)
-			}
-			if *strict {
-				if !utils.Have(contains, cb) {
-					isValid = false
-				}
-			} else {
-				if !utils.Some(contains, cb) {
-					isValid = false
-				}
-			}
-		}
-
-		if *prefix != "" {
-			if !strings.HasPrefix(address, *prefix) {
-				isValid = false
-			}
-		}
-
-		if *suffix != "" {
-			if !strings.HasSuffix(address, *suffix) {
-				isValid = false
-			}
-		}
-
-		if *regEx != "" && !r.MatchString(address) {
-			isValid = false
-		}
-
-		return isValid
+	if err := validatePassphraseMode(*mode, hasCustomPassphrase); err != nil {
+		log.Fatalf("Passphrase Error: %v", err)
 	}
+
+	// Context with gracefully shutdown signal
+	ctx, stop := signal.NotifyContext(context.Background(),
+		syscall.SIGHUP,  // kill -SIGHUP XXXX
+		syscall.SIGINT,  // kill -SIGINT XXXX or Ctrl+c
+		syscall.SIGQUIT, // kill -SIGQUIT XXXX
+		syscall.SIGTERM, // kill -SIGTERM XXXX
+	)
+	defer stop()
+
+	// Wallet Address Validator
+	validateAddress := buildAddressValidator(*contain, *prefix, *suffix, *regEx, *strict)
 	if *number <= 0 {
 		*number = -1
 	}
@@ -117,39 +102,14 @@ func main() {
 	}
 
 	// Repository
-	var repo repository.Repository
-	switch {
-	case *dbPath != "":
-		db, err := gorm.Open(sqlite.Open("./db/"+*dbPath), &gorm.Config{
-			Logger:                 logger.Default.LogMode(logger.Silent),
-			DryRun:                 *isDryrun,
-			SkipDefaultTransaction: true,
-		})
-		if err != nil {
-			panic(err)
-		}
-
-		defer func() {
-			db, _ := db.DB()
-			db.Close()
-		}()
-
-		if !*isDryrun {
-			if err := db.AutoMigrate(&wallets.Wallet{}); err != nil {
-				panic(err)
-			}
-		}
-
-		repo = repository.NewGormRepository(db, uint64(*concurrency))
-	default:
-		repo = repository.NewInMemoryRepository()
-	}
+	repo, closeRepo := openRepository(*dbPath, *isDryrun, *concurrency)
+	defer closeRepo()
 
 	// Wallet generator
 	var walletGenerator wallets.Generator
 	switch *mode {
 	case 1:
-		walletGenerator = wallets.NewGeneratorMnemonic(*bits)
+		walletGenerator = wallets.NewGeneratorMnemonicWithPassphrases(*bits, passphrases...)
 	case 2:
 		walletGenerator = wallets.NewGeneratorPrivatekey()
 	default:
@@ -184,4 +144,121 @@ func main() {
 	if err := generator.Start(); err != nil {
 		log.Printf("Generator Error: %+v", err)
 	}
+}
+
+func buildAddressValidator(contain, prefix, suffix, regEx string, strict bool) func(string) bool {
+	r, err := regexp.Compile(regEx)
+	if err != nil {
+		panic(err)
+	}
+	contains := strings.Split(contain, ",")
+	normalizedPrefix := utils.Add0xPrefix(prefix)
+
+	return func(address string) bool {
+		if len(contains) > 0 {
+			cb := func(c string) bool {
+				return strings.Contains(address, c)
+			}
+			if strict && !utils.Have(contains, cb) {
+				return false
+			}
+			if !strict && !utils.Some(contains, cb) {
+				return false
+			}
+		}
+		if normalizedPrefix != "" && !strings.HasPrefix(address, normalizedPrefix) {
+			return false
+		}
+		if suffix != "" && !strings.HasSuffix(address, suffix) {
+			return false
+		}
+		if regEx != "" && !r.MatchString(address) {
+			return false
+		}
+		return true
+	}
+}
+
+func openRepository(dbPath string, isDryrun bool, concurrency int) (repo repository.Repository, cleanup func()) {
+	if dbPath == "" {
+		return repository.NewInMemoryRepository(), func() {}
+	}
+
+	db, err := gorm.Open(sqlite.Open("./db/"+dbPath), &gorm.Config{
+		Logger:                 logger.Default.LogMode(logger.Silent),
+		DryRun:                 isDryrun,
+		SkipDefaultTransaction: true,
+	})
+	if err != nil {
+		panic(err)
+	}
+
+	if !isDryrun {
+		if err := db.AutoMigrate(&wallets.Wallet{}); err != nil {
+			panic(err)
+		}
+	}
+
+	cleanup = func() {
+		if sqlDB, dbErr := db.DB(); dbErr == nil {
+			_ = sqlDB.Close()
+		}
+	}
+	return repository.NewGormRepository(db, uint64(concurrency)), cleanup
+}
+
+func loadPassphrases(flagValues []string, filePath string) (passphrases []string, hasCustom bool, err error) {
+	seen := make(map[string]struct{})
+	result := make([]string, 0, len(flagValues))
+	addUnique := func(p string) {
+		if _, ok := seen[p]; ok {
+			return
+		}
+		seen[p] = struct{}{}
+		result = append(result, p)
+	}
+
+	for _, raw := range flagValues {
+		if raw == "" {
+			continue
+		}
+		for _, part := range strings.Split(raw, ",") {
+			if part == "" {
+				continue
+			}
+			addUnique(part)
+		}
+	}
+
+	if filePath != "" {
+		f, err := os.Open(filepath.Clean(filePath)) //nolint:gosec // user-specified CLI passphrase file path
+		if err != nil {
+			return nil, false, fmt.Errorf("failed to open passphrase file %q: %w", filePath, err)
+		}
+		defer func() { _ = f.Close() }()
+
+		scanner := bufio.NewScanner(f)
+		for scanner.Scan() {
+			line := strings.TrimSuffix(scanner.Text(), "\r")
+			if line == "" {
+				continue
+			}
+			addUnique(line)
+		}
+		if err := scanner.Err(); err != nil {
+			return nil, false, fmt.Errorf("failed to read passphrase file %q: %w", filePath, err)
+		}
+	}
+
+	if len(result) == 0 {
+		return []string{""}, false, nil
+	}
+	return result, true, nil
+}
+
+func validatePassphraseMode(mode int, hasCustomPassphrase bool) error {
+	if hasCustomPassphrase && mode != 1 {
+		return errors.New("passphrase is only supported in mode 1 (mnemonic mode)")
+	}
+	return nil
 }
